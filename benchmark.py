@@ -20,34 +20,14 @@ import time
 import numba
 import numpy as np
 
-from baseline import run_baseline_inplace
 from common import random_state
-from fusion import run_fusion_inplace
-import baseline
-import fusion
+from circuit_interface import resolve_methods, validate_case
 
 
-METHODS = {"baseline": run_baseline_inplace, "fusion": run_fusion_inplace}
+METHODS = resolve_methods("public")
 INPUT_POLICY = "fresh_source_copy_immediately_before_each_call; copy_not_timed; cache_state_uncontrolled"
 DEFAULT_NS = [12, 14, 16, 18, 20, 22]
 DEFAULT_PAIRS = [(0, 1), (0, 5), (0, 10)]
-
-
-def resolve_methods(timing_scope="kernel") -> dict:
-    """Adapter for PR4 bca34bf / PR5 7a8216f; pending C confirmation.
-
-    Use the generic baseline kernel for ALL targets in kernel mode, avoiding
-    a specialized (0,1) path as a confound in the target-position experiment.
-    Direct kernel calls still incur Python-call and Numba dispatch overhead.
-    """
-    if timing_scope == "kernel":
-        functions = {"baseline": baseline._baseline_targets_kernel,
-                     "fusion": fusion._fusion_kernel}
-    elif timing_scope == "public":
-        functions = METHODS
-    else:
-        raise ValueError("timing_scope must be kernel or public")
-    return functions
 
 
 def measure_once(method, source: np.ndarray, targets: tuple[int, int]) -> float:
@@ -57,38 +37,6 @@ def measure_once(method, source: np.ndarray, targets: tuple[int, int]) -> float:
     start = time.perf_counter()
     method(state, q1, q2)
     return time.perf_counter() - start
-
-
-def validate_case(n_qubits, gate_sequence, fusion_groups):
-    """E's explicit input contract: two distinct H targets, one fusion group.
-
-    Example: n_qubits=20, gate_sequence=[('H', 0), ('H', 5)],
-    fusion_groups=[[0, 1]]. Group entries index gates, not qubits.
-    More general circuits require additional A/B capabilities and are rejected.
-    """
-    if type(n_qubits) is not int or not 2 <= n_qubits <= 24:
-        raise ValueError("n_qubits must be a Python int between 2 and 24 (not bool)")
-    if not isinstance(gate_sequence, (list, tuple)) or len(gate_sequence) != 2:
-        raise ValueError("gate_sequence must contain exactly two ('H', target) gates")
-    targets = []
-    for gate in gate_sequence:
-        if (not isinstance(gate, (list, tuple)) or len(gate) != 2
-                or not isinstance(gate[0], str) or gate[0] != "H"):
-            raise ValueError("Each gate must be ('H', target)")
-        target = gate[1]
-        if type(target) is not int or not 0 <= target < n_qubits:
-            raise ValueError("Gate targets must be Python ints in [0, n_qubits), not bool")
-        targets.append(target)
-    if targets[0] == targets[1]:
-        raise ValueError("The current two-gate fusion requires distinct targets")
-    if (not isinstance(fusion_groups, (list, tuple)) or len(fusion_groups) != 1
-            or not isinstance(fusion_groups[0], (list, tuple))
-            or len(fusion_groups[0]) != 2
-            or any(type(i) is not int for i in fusion_groups[0])
-            or list(fusion_groups[0]) != [0, 1]):
-        raise ValueError("fusion_groups must be [[0, 1]], indexing the two gates")
-    return {"n_qubits": n_qubits, "targets": tuple(targets),
-            "gate_sequence": [("H", q) for q in targets], "fusion_groups": [[0, 1]]}
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -123,7 +71,7 @@ def build_cases(experiment, ns, fixed_n, pairs):
 def source_identity():
     root = Path(__file__).resolve().parent
     hashes = {}
-    for name in ("benchmark.py", "baseline.py", "fusion.py", "common.py"):
+    for name in ("benchmark.py", "baseline.py", "fusion.py", "common.py", "circuit_interface.py"):
         path = root / name
         if path.exists():
             hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -179,7 +127,6 @@ def run_benchmark(n_qubits, gate_sequence, fusion_groups, *, repeats=20,
     """Unified single-case entry point; returns the output directory.
 
     run_benchmark(20, [('H', 0), ('H', 5)], [[0, 1]])
-    This documented two-gate format is E's proposed contract for C to confirm.
     """
     case = {"experiment": "custom", **validate_case(n_qubits, gate_sequence, fusion_groups)}
     return _run_cases([case], repeats, seed, output,
@@ -216,13 +163,13 @@ def _run_cases(cases, repeats, seed, output, *, warmup_iterations, timing_scope)
         "dtype": "complex128", "seed": seed, "repeats": repeats,
         "warmup_iterations": warmup_iterations,
         "cases": cases, "timing_scope": timing_scope, "input_policy": INPUT_POLICY,
-        "adapter": "PR4 bca34bf2c9284bd9473a9dec5706be66b595a2cb + PR5 7a8216fc481a8b5a2d6c04e6e0b5242dc813ab6e; pending C confirmation",
+        "adapter": "circuit_interface.resolve_methods",
         "timing_detail": ("direct generic kernel calls; public validation excluded; Python call and Numba dispatch overhead remain"
                           if timing_scope == "kernel" else
                           "direct public calls; validation and dispatch included; baseline (0,1) uses specialized path"),
         "timer": "time.perf_counter", "timer_resolution_seconds": time.get_clock_info("perf_counter").resolution,
         "csv_write_policy": "only after all cases and timing loops finish successfully",
-        "input_contract": "two ('H', target) gates, fusion_groups=[[0,1]]; proposed format pending C confirmation",
+        "input_contract": "two ('H', target) gates, fusion_groups=[[0,1]]",
         "order_policy": "baseline-first on odd rounds; fusion-first on even rounds",
         "speedup_definition": "ratio of medians, not median of per-round ratios",
         "quartile_method": "numpy.percentile linear", "argv": sys.argv,
@@ -241,8 +188,8 @@ def _run_cases(cases, repeats, seed, output, *, warmup_iterations, timing_scope)
             source = random_state(n, seed)
             left, right = source.copy(), source.copy()
             # Validate public calls BEFORE using unchecked kernels or any timer.
-            run_baseline_inplace(left, *targets)
-            run_fusion_inplace(right, *targets)
+            METHODS["baseline"](left, *targets)
+            METHODS["fusion"](right, *targets)
             error = float(np.max(np.abs(left - right)))
             if not np.allclose(left, right, rtol=1e-12, atol=1e-12):
                 raise RuntimeError(f"Correctness failure: {case}; max error={error}")

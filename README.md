@@ -56,6 +56,31 @@ python -m pytest -q
 5. 无效输入类型、长度检查。
 6. 不同目标位及反序目标的独立矩阵参照、非法目标拒绝且输入保持原样。
 
+### C 模块统一接口
+
+```python
+from circuit_interface import run_circuit_inplace
+from common import random_state
+
+n_qubits = 6
+gate_sequence = [("H", 0), ("H", 5)]
+fusion_groups = [[0, 1]]
+source = random_state(n_qubits)
+
+baseline_state = source.copy()
+fusion_state = source.copy()
+run_circuit_inplace(baseline_state, n_qubits, gate_sequence, fusion_groups, method="baseline")
+run_circuit_inplace(fusion_state, n_qubits, gate_sequence, fusion_groups, method="fusion")
+```
+
+当前实验支持 2–24 个 qubit 和两个不同目标上的 H 门。目标从 0 开始编号，
+qubit 0 对应状态索引的最低位。`fusion_groups=[[0, 1]]` 表示融合门序列中的
+第 0、1 个门。两种方法都直接修改传入的状态向量。
+
+Benchmark 复用 C 模块的参数校验。两种计时模式均将预热和输入复制放在计时区间外。
+`kernel` 模式直接调用 Numba 内核，包含 Python 调用和 Numba 调度开销。
+`public` 模式测量公开函数调用，包含公开函数内部的参数检查。
+
 ## 3. 运行初步性能实验
 
 先用小规模快速检查：
